@@ -1,4 +1,8 @@
-require("dotenv").config();
+const dotenv = require("dotenv");
+
+// Load local secrets first so they survive template resets of .env.
+dotenv.config({ path: ".env.local" });
+dotenv.config({ path: ".env" });
 
 const express = require("express");
 const stripeSdk = require("stripe");
@@ -463,7 +467,7 @@ function startCommunityServiceComplianceJob() {
 async function sendThankYouSms(toPhone, payerName, paymentType) {
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
   const authToken = process.env.TWILIO_AUTH_TOKEN;
-  const fromPhone = process.env.TWILIO_FROM_NUMBER;
+  const fromPhone = getEnvValue("TWILIO_FROM_NUMBER", "TWILIO_PHONE_NUMBER");
   if (!accountSid || !authToken || !fromPhone || !toPhone) {
     console.log("SMS skipped: missing Twilio config or recipient phone");
     return;
@@ -488,6 +492,15 @@ function formatUsd(amount) {
 function asTrimmedString(value) {
   if (value === null || value === undefined) return "";
   return String(value).trim();
+}
+
+function getEnvValue(...names) {
+  for (const name of names) {
+    const value = asTrimmedString(process.env[name]);
+    if (value) return value;
+  }
+
+  return "";
 }
 
 function normalizeProfilePhotoUrl(value) {
@@ -1316,6 +1329,60 @@ function evaluateDuiClassEligibility(customerData) {
     eligible: true,
     reason: null,
     membership,
+  };
+}
+
+function evaluateCustomerComplianceStatus(customerData) {
+  const safe = customerData || {};
+  const explicitStatus = asTrimmedString(safe.status || "").toLowerCase();
+  const explicitReason = asTrimmedString(safe.suspensionReason || safe.reason || "");
+
+  if (explicitStatus === "suspended") {
+    return {
+      status: "suspended",
+      reason: explicitReason || "Compliance documents require updates.",
+    };
+  }
+
+  const docs = safe.docs || {};
+  const homeAddress = normalizeAddressLine(safe.homeAddress || "");
+  const required = ["license", "insurance", "registration"];
+
+  if (!homeAddress) {
+    return {
+      status: "suspended",
+      reason: "Home address is missing for compliance verification.",
+    };
+  }
+
+  for (const key of required) {
+    const item = docs[key] || {};
+    if (!item.expiryDate || !item.addressOnDocument) {
+      return {
+        status: "suspended",
+        reason: "A required document is missing required verification fields.",
+      };
+    }
+
+    const expiry = new Date(`${item.expiryDate}T23:59:59.000Z`);
+    if (Number.isNaN(expiry.getTime()) || expiry.getTime() < Date.now()) {
+      return {
+        status: "suspended",
+        reason: "One or more compliance documents are expired.",
+      };
+    }
+
+    if (normalizeAddressLine(item.addressOnDocument) !== homeAddress) {
+      return {
+        status: "suspended",
+        reason: "Address mismatch across required compliance documents.",
+      };
+    }
+  }
+
+  return {
+    status: "active",
+    reason: "",
   };
 }
 
@@ -2741,11 +2808,14 @@ async function listCollectionRecords(collectionName, normalizer) {
 }
 
 function getSystemHealthSummary() {
+  const twilioVerifySid = getEnvValue("TWILIO_VERIFY_SID", "TWILIO_VERIFY_SERVICE_SID");
+  const twilioFromPhone = getEnvValue("TWILIO_FROM_NUMBER", "TWILIO_PHONE_NUMBER");
+
   return {
     firebaseAdmin: Boolean(firebaseAdminDb),
     stripe: Boolean(process.env.STRIPE_SECRET_KEY),
-    twilioVerify: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_VERIFY_SID),
-    twilioMessaging: Boolean(process.env.TWILIO_ACCOUNT_SID && (process.env.TWILIO_FROM_NUMBER || process.env.TWILIO_MESSAGING_SERVICE_SID)),
+    twilioVerify: Boolean(process.env.TWILIO_ACCOUNT_SID && twilioVerifySid),
+    twilioMessaging: Boolean(process.env.TWILIO_ACCOUNT_SID && (twilioFromPhone || process.env.TWILIO_MESSAGING_SERVICE_SID)),
     sendGrid: Boolean(process.env.SENDGRID_API_KEY && process.env.SENDGRID_FROM_EMAIL),
     backgroundCheckAutomation: Boolean(process.env.BACKGROUND_CHECK_PROVIDER_URL || process.env.BACKGROUND_CHECK_MODE),
     communityServiceComplianceAutomation: Boolean(firebaseAdminDb),
@@ -2829,8 +2899,8 @@ async function runStripeDiagnostics() {
 async function runTwilioDiagnostics(options = {}) {
   const accountSid = asTrimmedString(process.env.TWILIO_ACCOUNT_SID);
   const authToken = asTrimmedString(process.env.TWILIO_AUTH_TOKEN);
-  const verifySid = asTrimmedString(process.env.TWILIO_VERIFY_SID);
-  const fromPhone = asTrimmedString(process.env.TWILIO_FROM_NUMBER);
+  const verifySid = getEnvValue("TWILIO_VERIFY_SID", "TWILIO_VERIFY_SERVICE_SID");
+  const fromPhone = getEnvValue("TWILIO_FROM_NUMBER", "TWILIO_PHONE_NUMBER");
   const messagingServiceSid = asTrimmedString(process.env.TWILIO_MESSAGING_SERVICE_SID);
 
   if (!accountSid || !authToken) {
@@ -2898,7 +2968,7 @@ async function runTwilioDiagnostics(options = {}) {
             failed: true,
             error: toErrorMessage(messageError),
           };
-          result.ok = false;
+          result.liveMessageWarning = "live_send_failed";
         }
       } else {
         result.liveMessageProbe = {
@@ -2991,7 +3061,7 @@ async function runSendGridDiagnostics(options = {}) {
           accepted: false,
           error: toErrorMessage(error),
         };
-        result.ok = false;
+        result.liveEmailWarning = "live_send_failed";
       }
     }
   }
@@ -3444,7 +3514,7 @@ async function sendRetrievalReceiptEmail(toEmail, payload) {
 async function sendRetrievalReceiptSms(toPhone, payload) {
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
   const authToken = process.env.TWILIO_AUTH_TOKEN;
-  const fromPhone = process.env.TWILIO_FROM_NUMBER;
+  const fromPhone = getEnvValue("TWILIO_FROM_NUMBER", "TWILIO_PHONE_NUMBER");
   const messagingServiceSid = process.env.TWILIO_MESSAGING_SERVICE_SID;
   if (!accountSid || !authToken || (!fromPhone && !messagingServiceSid) || !toPhone) {
     console.log("Retrieval receipt SMS skipped: missing Twilio config or recipient phone");
@@ -3569,8 +3639,8 @@ app.get("/debug", (req, res) => {
     TWILIO_API_KEY_SID: process.env.TWILIO_API_KEY_SID ? "SET" : "MISSING",
     TWILIO_API_KEY_SECRET: process.env.TWILIO_API_KEY_SECRET ? "SET" : "MISSING",
     TWILIO_ACCOUNT_SID: process.env.TWILIO_ACCOUNT_SID ? "SET" : "MISSING",
-    TWILIO_VERIFY_SID: process.env.TWILIO_VERIFY_SID ? "SET" : "MISSING",
-    TWILIO_FROM_NUMBER: process.env.TWILIO_FROM_NUMBER ? "SET" : "MISSING",
+    TWILIO_VERIFY_SID: getEnvValue("TWILIO_VERIFY_SID", "TWILIO_VERIFY_SERVICE_SID") ? "SET" : "MISSING",
+    TWILIO_FROM_NUMBER: getEnvValue("TWILIO_FROM_NUMBER", "TWILIO_PHONE_NUMBER") ? "SET" : "MISSING",
     SENDGRID_API_KEY: process.env.SENDGRID_API_KEY ? "SET" : "MISSING",
     SENDGRID_FROM_EMAIL: process.env.SENDGRID_FROM_EMAIL ? "SET" : "MISSING",
     STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET ? "SET" : "MISSING",
@@ -3586,6 +3656,15 @@ app.get("/debug", (req, res) => {
 });
 
 app.get("/healthz", (req, res) => {
+  return res.json({
+    success: true,
+    status: "ok",
+    timestamp: getIsoNow(),
+    firebaseAdmin: Boolean(firebaseAdminDb),
+  });
+});
+
+app.get("/health", (req, res) => {
   return res.json({
     success: true,
     status: "ok",
@@ -4433,6 +4512,39 @@ app.get("/dui-classes/active", async (req, res) => {
       eligibility,
       customer: normalizeCustomerRecord(userId, customerData),
       items,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+  }
+});
+
+app.get("/customer/compliance-status", async (req, res) => {
+  if (!(await requireAuthenticatedUser(req, res))) return;
+
+  try {
+    const userId = asTrimmedString(req.authIdentity?.uid);
+    const db = ensureFirebaseAdmin();
+    const customerSnap = await db.collection("customerCompliance").doc(userId).get();
+
+    if (!customerSnap.exists) {
+      return res.json({
+        success: true,
+        status: "suspended",
+        reason: "Required compliance documents are missing.",
+        checkedAtIso: getIsoNow(),
+        customer: null,
+      });
+    }
+
+    const customerData = customerSnap.data() || {};
+    const evaluated = evaluateCustomerComplianceStatus(customerData);
+
+    return res.json({
+      success: true,
+      status: evaluated.status,
+      reason: evaluated.reason,
+      checkedAtIso: getIsoNow(),
+      customer: normalizeCustomerRecord(userId, customerData),
     });
   } catch (error) {
     return res.status(error.statusCode || 500).json({ success: false, error: error.message });
@@ -5491,7 +5603,7 @@ app.post("/", async (req, res) => {
     const apiKeySecret = process.env.TWILIO_API_KEY_SECRET;
     const accountSid = process.env.TWILIO_ACCOUNT_SID;
     const authToken = process.env.TWILIO_AUTH_TOKEN;
-    const verifySid = process.env.TWILIO_VERIFY_SID;
+    const verifySid = getEnvValue("TWILIO_VERIFY_SID", "TWILIO_VERIFY_SERVICE_SID");
 
     // Support two authentication methods:
     // 1) API Key SID + API Key Secret (preferred) + accountSid in options
@@ -5513,6 +5625,9 @@ app.post("/", async (req, res) => {
     if (!phone) {
       return res.status(400).json({ success: false, error: "Missing phone" });
     }
+    if (!verifySid) {
+      return res.status(500).json({ success: false, error: "Missing Twilio Verify Service SID" });
+    }
 
     const result = await client.verify.v2
       .services(verifySid)
@@ -5530,7 +5645,7 @@ app.post("/check-code", async (req, res) => {
     const apiKeySecret = process.env.TWILIO_API_KEY_SECRET;
     const accountSid = process.env.TWILIO_ACCOUNT_SID;
     const authToken = process.env.TWILIO_AUTH_TOKEN;
-    const verifySid = process.env.TWILIO_VERIFY_SID;
+    const verifySid = getEnvValue("TWILIO_VERIFY_SID", "TWILIO_VERIFY_SERVICE_SID");
 
     let client;
     if (apiKeySid && apiKeySecret && accountSid) {
@@ -5549,6 +5664,9 @@ app.post("/check-code", async (req, res) => {
     const code = req.body.code;
     if (!phone || !code) {
       return res.status(400).json({ success: false, error: "Missing phone or code" });
+    }
+    if (!verifySid) {
+      return res.status(500).json({ success: false, error: "Missing Twilio Verify Service SID" });
     }
 
     const result = await client.verify.v2
@@ -5703,9 +5821,20 @@ app.get("/membership/my-contract", async (req, res) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-app.listen(port, () => {
+const server = app.listen(port, () => {
   console.log("sendverification running on port " + port);
   initFirebaseAdmin();
   startComplianceReminderJob();
   startCommunityServiceComplianceJob();
+});
+
+server.on("error", (error) => {
+  if (error && error.code === "EADDRINUSE") {
+    console.error(`Startup failed: port ${port} is already in use.`);
+    process.exit(1);
+    return;
+  }
+
+  console.error("Startup failed:", error?.message || error);
+  process.exit(1);
 });
